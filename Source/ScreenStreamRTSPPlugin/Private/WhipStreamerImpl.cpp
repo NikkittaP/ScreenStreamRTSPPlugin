@@ -288,9 +288,10 @@ bool FWhipStreamerImpl::Start(const FSettings& InSettings)
 						g_object_set(E, Name, Val, nullptr);
 					}
 				};
-				SetUintIfPresent(Whip, "min-bitrate",   1000000u);   // 1 Mbps floor
-				SetUintIfPresent(Whip, "start-bitrate", 3000000u);   // skip the slow ramp
-				SetUintIfPresent(Whip, "max-bitrate",   6000000u);
+				auto KbpsToBps = [](int Kbps) { return (guint)(Kbps > 0 ? Kbps : 1) * 1000u; };
+				SetUintIfPresent(Whip, "min-bitrate",   KbpsToBps(I->Settings.MinBitrateKbps));
+				SetUintIfPresent(Whip, "start-bitrate", KbpsToBps(I->Settings.StartBitrateKbps));
+				SetUintIfPresent(Whip, "max-bitrate",   KbpsToBps(I->Settings.MaxBitrateKbps));
 
 				std::lock_guard<std::mutex> Lock(I->AppSrcMutex);
 				I->AppSrc = AppSrc;   // keep the ref returned by get_by_name
