@@ -18,6 +18,10 @@ DEFINE_LOG_CATEGORY(LogStreamRTSP);
 #include "RenderingThread.h"
 #include "Async/ParallelFor.h"
 
+#if WITH_EDITOR
+#include "UObject/UnrealType.h"   // FPropertyChangedEvent / GET_MEMBER_NAME_CHECKED
+#endif
+
 #include <atomic>
 
 // Refcounted owner of one finished BGRA frame. The pixel array is MOVED in and
@@ -76,60 +80,220 @@ AStreamManagerRTSP::AStreamManagerRTSP()
 	PrimaryActorTick.bCanEverTick = true;
 }
 
+// ── Transport mode ───────────────────────────────────────────────────────────
+// StreamMode is the editor-facing selector; bEnableRtsp / bEnableWebRtc are what
+// BeginPlay actually reads. Keeping the flags authoritative at runtime is what
+// makes this addition non-breaking: code that predates the enum and writes the
+// flags directly behaves exactly as before.
+
+void AStreamManagerRTSP::ApplyStreamModeToFlags()
+{
+	switch (StreamMode)
+	{
+		case EScreenStreamMode::RtspOnly:
+			bEnableRtsp = true;  bEnableWebRtc = false; break;
+		case EScreenStreamMode::WebRtcOnly:
+			bEnableRtsp = false; bEnableWebRtc = true;  break;
+		case EScreenStreamMode::RtspAndWebRtc:
+			bEnableRtsp = true;  bEnableWebRtc = true;  break;
+		case EScreenStreamMode::Disabled:
+			bEnableRtsp = false; bEnableWebRtc = false; break;
+	}
+}
+
+void AStreamManagerRTSP::SyncStreamModeFromFlags()
+{
+	if (bEnableRtsp && bEnableWebRtc)       { StreamMode = EScreenStreamMode::RtspAndWebRtc; }
+	else if (bEnableRtsp)                   { StreamMode = EScreenStreamMode::RtspOnly; }
+	else if (bEnableWebRtc)                 { StreamMode = EScreenStreamMode::WebRtcOnly; }
+	else                                    { StreamMode = EScreenStreamMode::Disabled; }
+}
+
+void AStreamManagerRTSP::SetStreamMode(EScreenStreamMode NewMode)
+{
+	StreamMode = NewMode;
+	ApplyStreamModeToFlags();
+}
+
+EScreenStreamMode AStreamManagerRTSP::GetStreamMode() const
+{
+	// Derived from the flags, not from StreamMode: direct flag writes stay honest.
+	if (bEnableRtsp && bEnableWebRtc) { return EScreenStreamMode::RtspAndWebRtc; }
+	if (bEnableRtsp)                  { return EScreenStreamMode::RtspOnly; }
+	if (bEnableWebRtc)                { return EScreenStreamMode::WebRtcOnly; }
+	return EScreenStreamMode::Disabled;
+}
+
+FString AStreamManagerRTSP::GetRtspUrl(const FString& Host) const
+{
+	if (!bEnableRtsp)
+	{
+		return FString();
+	}
+	// Mirror the server's own fallback (see RTSPStreamerImpl::Start) so the URL we
+	// report is the one clients must actually use.
+	FString Path = MountPoint;
+	if (Path.IsEmpty())
+	{
+		Path = TEXT("/cam0");
+	}
+	else if (!Path.StartsWith(TEXT("/")))
+	{
+		Path = TEXT("/") + Path;
+	}
+	return FString::Printf(TEXT("rtsp://%s:%d%s"), *Host, ServerPort, *Path);
+}
+
+bool AStreamManagerRTSP::IsWebRtcPublishing() const
+{
+	return WhipStreamerImpl != nullptr && WhipStreamerImpl->IsRunning();
+}
+
+void AStreamManagerRTSP::PostInitProperties()
+{
+	Super::PostInitProperties();
+	// Fresh instance: make the dropdown agree with the (default) flags.
+	SyncStreamModeFromFlags();
+}
+
+void AStreamManagerRTSP::PostLoad()
+{
+	Super::PostLoad();
+	// Actors saved before StreamMode existed only carry the flags — derive the
+	// mode from them so the Details panel shows what will actually happen.
+	SyncStreamModeFromFlags();
+}
+
+#if WITH_EDITOR
+void AStreamManagerRTSP::PostEditChangeProperty(FPropertyChangedEvent& PropertyChangedEvent)
+{
+	if (PropertyChangedEvent.GetPropertyName() ==
+		GET_MEMBER_NAME_CHECKED(AStreamManagerRTSP, StreamMode))
+	{
+		ApplyStreamModeToFlags();
+	}
+
+	Super::PostEditChangeProperty(PropertyChangedEvent);
+}
+#endif
+
 void AStreamManagerRTSP::BeginPlay()
 {
 	Super::BeginPlay();
 
+	// The flags are authoritative from here on; make StreamMode agree with them so
+	// the PIE Details panel (and GetStreamMode()) never contradict what runs.
+	SyncStreamModeFromFlags();
+
 	if (!CaptureComponent)
 	{
-		UE_LOG(LogStreamRTSP, Error, TEXT("No CaptureComponent set! RTSP stream will not start."));
+		UE_LOG(LogStreamRTSP, Error,
+			TEXT("No CaptureComponent set! Assign a Scene Capture 2D in Stream|Source — no stream will start."));
 		return;
+	}
+
+	// Report the effective transport up front: the flags are what BeginPlay acts
+	// on, and they may have been set directly rather than through StreamMode.
+	{
+		const TCHAR* ModeText =
+			(bEnableRtsp && bEnableWebRtc) ? TEXT("RTSP + WebRTC (WHIP)") :
+			bEnableRtsp                    ? TEXT("RTSP only") :
+			bEnableWebRtc                  ? TEXT("WebRTC (WHIP) only") :
+			                                 TEXT("Disabled (no transport)");
+		UE_LOG(LogStreamRTSP, Log, TEXT("Stream mode: %s — %dx%d @ %d fps"),
+			ModeText, FrameWidth, FrameHeight, TargetFPS);
+		if (!bEnableRtsp && !bEnableWebRtc)
+		{
+			UE_LOG(LogStreamRTSP, Warning,
+				TEXT("Both transports are off (Stream Mode = Disabled); nothing will be published."));
+		}
 	}
 
 	SetupCaptureComponent();
 
-	FRTSPStreamerImpl::SetLogCallback(&RtspLogToUE);
-	StreamerImpl = new FRTSPStreamerImpl();
-
-	FRTSPStreamerImpl::FSettings Settings;
-	Settings.Port               = ServerPort;
-	Settings.MountPoint         = TCHAR_TO_UTF8(*MountPoint);
-	Settings.Width              = FrameWidth;
-	Settings.Height             = FrameHeight;
-	Settings.Fps                = TargetFPS;
-	Settings.BitrateKbps        = TargetBitrateKbps;
-	Settings.bUseHardwareEncoder = bUseHardwareEncoder;
-
-	if (!StreamerImpl->Start(Settings))
+	// The embedded RTSP server binds ServerPort. When disabled (WHIP-only rigs)
+	// we skip it entirely so several managers can coexist in one process without
+	// fighting over the port; the WHIP publish below is independent of RTSP.
+	if (bEnableRtsp)
 	{
-		UE_LOG(LogStreamRTSP, Error, TEXT("FRTSPStreamerImpl::Start failed; RTSP stream unavailable."));
-		delete StreamerImpl;
-		StreamerImpl = nullptr;
+		FRTSPStreamerImpl::SetLogCallback(&RtspLogToUE);
+		StreamerImpl = new FRTSPStreamerImpl();
+
+		FRTSPStreamerImpl::FSettings Settings;
+		Settings.Port               = ServerPort;
+		Settings.MountPoint         = TCHAR_TO_UTF8(*MountPoint);
+		Settings.Width              = FrameWidth;
+		Settings.Height             = FrameHeight;
+		Settings.Fps                = TargetFPS;
+		Settings.BitrateKbps        = TargetBitrateKbps;
+		Settings.bUseHardwareEncoder = bUseHardwareEncoder;
+
+		if (!StreamerImpl->Start(Settings))
+		{
+			UE_LOG(LogStreamRTSP, Error, TEXT("FRTSPStreamerImpl::Start failed; RTSP stream unavailable."));
+			delete StreamerImpl;
+			StreamerImpl = nullptr;
+		}
+		else
+		{
+			UE_LOG(LogStreamRTSP, Log, TEXT("RTSP server listening on %s"), *GetRtspUrl());
+		}
+	}
+	else
+	{
+		UE_LOG(LogStreamRTSP, Log, TEXT("RTSP server disabled; no TCP port is bound by this actor."));
 	}
 
-	// ── Optional WebRTC/WHIP publish (additive; independent of RTSP clients) ──
+	// ── WebRTC/WHIP publish (independent of RTSP and of RTSP clients) ─────────
 	if (bEnableWebRtc && !WhipUrl.IsEmpty())
 	{
-		FWhipStreamerImpl::SetLogCallback(&WhipLogToUE);
-		WhipStreamerImpl = new FWhipStreamerImpl();
-
-		FWhipStreamerImpl::FSettings WhipSettings;
-		WhipSettings.WhipEndpoint = TCHAR_TO_UTF8(*WhipUrl);
-		WhipSettings.Width        = FrameWidth;
-		WhipSettings.Height       = FrameHeight;
-		WhipSettings.Fps          = TargetFPS;
-
-		if (!WhipStreamerImpl->Start(WhipSettings))
+		if (!StartWhipPublisher())
 		{
-			UE_LOG(LogStreamRTSP, Error, TEXT("FWhipStreamerImpl::Start failed; WebRTC publish unavailable (RTSP still works)."));
-			delete WhipStreamerImpl;
-			WhipStreamerImpl = nullptr;
+			UE_LOG(LogStreamRTSP, Error,
+				TEXT("FWhipStreamerImpl::Start failed; WebRTC publish unavailable%s. Will retry."),
+				bEnableRtsp ? TEXT(" (RTSP is unaffected)") : TEXT(""));
 		}
 	}
 	else if (bEnableWebRtc)
 	{
-		UE_LOG(LogStreamRTSP, Warning, TEXT("bEnableWebRtc is true but WhipUrl is empty; WebRTC publish skipped."));
+		UE_LOG(LogStreamRTSP, Warning,
+			TEXT("WebRTC is enabled but WHIP URL is empty; set Stream|WebRTC → WHIP URL. Publish skipped."));
 	}
+}
+
+bool AStreamManagerRTSP::StartWhipPublisher()
+{
+	if (WhipStreamerImpl)
+	{
+		WhipStreamerImpl->Stop();
+		delete WhipStreamerImpl;
+		WhipStreamerImpl = nullptr;
+	}
+
+	FWhipStreamerImpl::SetLogCallback(&WhipLogToUE);
+	WhipStreamerImpl = new FWhipStreamerImpl();
+
+	FWhipStreamerImpl::FSettings WhipSettings;
+	WhipSettings.WhipEndpoint     = TCHAR_TO_UTF8(*WhipUrl);
+	WhipSettings.AuthToken        = TCHAR_TO_UTF8(*WhipAuthToken);
+	WhipSettings.Width            = FrameWidth;
+	WhipSettings.Height           = FrameHeight;
+	WhipSettings.Fps              = TargetFPS;
+	WhipSettings.MinBitrateKbps   = WebRtcMinBitrateKbps;
+	WhipSettings.StartBitrateKbps = WebRtcStartBitrateKbps;
+	WhipSettings.MaxBitrateKbps   = WebRtcMaxBitrateKbps;
+
+	if (!WhipStreamerImpl->Start(WhipSettings))
+	{
+		delete WhipStreamerImpl;
+		WhipStreamerImpl = nullptr;
+		return false;
+	}
+
+	// Fresh publish is up — reset the backoff so the NEXT failure starts small.
+	WhipRetryDelay     = 0.0f;
+	WhipRetryCountdown = 0.0f;
+	return true;
 }
 
 void AStreamManagerRTSP::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -186,6 +350,39 @@ bool AStreamManagerRTSP::IsStreaming() const
 void AStreamManagerRTSP::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
+
+	// ── WHIP auto-retry ──────────────────────────────────────────────────────
+	// The publish died (bus ERROR/EOS → IsRunning()==false) or never started
+	// (e.g. ingress answered 503 "timed out while waiting for ICE candidate
+	// gathering" during a burst of simultaneous rig start-ups). Re-create the
+	// pipeline with capped exponential backoff: 2s → 4s → … → 30s.
+	if (bEnableWebRtc && !WhipUrl.IsEmpty() && IsValid(CaptureComponent) &&
+		(WhipStreamerImpl == nullptr || !WhipStreamerImpl->IsRunning()))
+	{
+		if (WhipRetryDelay <= 0.0f)
+		{
+			WhipRetryDelay     = WhipRetryDelayInitial;
+			WhipRetryCountdown = WhipRetryDelayInitial;
+			UE_LOG(LogStreamRTSP, Warning,
+				TEXT("WHIP publish is down (url=%s); retrying in %.0fs."), *WhipUrl, WhipRetryDelay);
+		}
+		else
+		{
+			WhipRetryCountdown -= DeltaTime;
+			if (WhipRetryCountdown <= 0.0f)
+			{
+				UE_LOG(LogStreamRTSP, Log, TEXT("WHIP publish retry (url=%s)…"), *WhipUrl);
+				if (!StartWhipPublisher())
+				{
+					// Start() itself failed — schedule the next attempt, backed off.
+					WhipRetryDelay     = FMath::Min(WhipRetryDelay * 2.0f, WhipRetryDelayMax);
+					WhipRetryCountdown = WhipRetryDelay;
+				}
+				// On success StartWhipPublisher() reset the backoff to 0; if the
+				// publish dies again later, the branch above re-arms from 2s.
+			}
+		}
+	}
 
 	// ── Self-driven capture cadence ──────────────────────────────────────────
 	// Only burn GPU on readback while someone needs the frames: an RTSP client is

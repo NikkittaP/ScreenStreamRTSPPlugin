@@ -47,6 +47,12 @@ public:
 		int         Width = 1920;
 		int         Height = 1080;
 		int         Fps = 30;
+		// Congestion-control (GCC) bitrate window in kbps, applied to
+		// whipclientsink when it exposes the properties. The defaults match the
+		// values this pipeline used before they were configurable.
+		int         MinBitrateKbps   = 1000;
+		int         StartBitrateKbps = 3000;
+		int         MaxBitrateKbps   = 6000;
 	};
 
 	// Level: 0=Log, 1=Warning, 2=Error, 3=Verbose. Msg is UTF-8.

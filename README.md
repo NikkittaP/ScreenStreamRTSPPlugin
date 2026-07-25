@@ -1,42 +1,67 @@
 # ScreenStreamRTSPPlugin
 
-**Version:** 1.2.0  
-**Engine Version:** Unreal Engine 5.5+ (developed on 5.7)  
+**Version:** 1.4.0  
+**Engine Version:** Unreal Engine 5.5+ (developed on 5.7, in production on 5.8)  
 **Platforms:** Win64, Linux  
 **License:** MIT License
 
 ## Description
 
-ScreenStreamRTSPPlugin captures an Unreal `SceneCapture2D` render, H.264-encodes it,
-and serves it as an **RTSP** stream from an embedded GStreamer `rtsp-server` running
-inside the engine — no external media server (MediaMTX, etc.) required. It can
-alpha-composite one or more UMG `UUserWidget` overlays onto every frame (HUD labels,
-telemetry, annotations) and can change the stream resolution at runtime without
-dropping the connection.
+ScreenStreamRTSPPlugin streams an Unreal `SceneCapture2D` render out of the engine
+over **RTSP**, **WebRTC (WHIP)**, or both at once — no external media server
+(MediaMTX, etc.) required. It can alpha-composite one or more UMG `UUserWidget`
+overlays onto every frame (HUD labels, telemetry, annotations) and can change the
+stream resolution at runtime without dropping the connection.
 
 It is the RTSP/H.264 sibling of
 [ScreenStreamMJPEGPlugin](https://github.com/NikkittaP/ScreenStreamMJPEGPlugin) and
 reuses the same SceneCapture front-end.
 
-Optionally, the same frames can also be published over **WebRTC** using **WHIP**
-(WebRTC-HTTP Ingestion Protocol) to any WHIP ingest endpoint (e.g. a LiveKit
-Ingress). This is additive and **off by default**, so RTSP is unaffected unless you
-turn it on — see [WebRTC / WHIP publishing](#webrtc--whip-publishing-optional).
+## Two transports, one actor
+
+Everything is configured on a single `StreamManagerRTSP` actor. The **Stream Mode**
+dropdown picks the transport; the Details panel then shows only the settings that
+apply to it.
+
+| | **RTSP** | **WebRTC (WHIP)** |
+|---|---|---|
+| Server | embedded `gst-rtsp-server` inside the engine | none — the engine *publishes* to your WHIP ingest |
+| Ports bound | one TCP port per actor (`ServerPort`) | **none** |
+| Actors per process | one per port | unlimited — a rig per camera is the intended use |
+| Encoding | in-plugin H.264 (NVENC or `x264enc`), fixed `TargetBitrateKbps` | `whipclientsink` auto-encodes and runs congestion control (adaptive) |
+| Encodes when | only while a client is connected | continuously while enabled (a WHIP ingest has no "client connected" signal) |
+| Viewer | any RTSP player (VLC, ffplay, `gst-launch`) | subscribes on the SFU / media-server side |
+| Extra deps | none beyond core GStreamer | `whipclientsink` (gst-plugins-rs) + `webrtcbin` (gst-plugins-bad) |
+
+**Which mode do I want?**
+
+- **RTSP only** (default) — one camera, classic pull-based playback, no infrastructure.
+- **WebRTC only** — many cameras from one process, browser viewers, NAT traversal, or
+  an SFU (LiveKit etc.) fanning the stream out. Binds no port, so N actors coexist.
+- **Both** — the same captured frame feeds both pipelines (zero-copy; one encode each).
+
+Choosing a mode sets the two independent runtime flags `bEnableRtsp` /
+`bEnableWebRtc`, which are what the actor reads at `BeginPlay`. Setting those flags
+directly from C++/Blueprint still works exactly as before — see
+[Transport mode API](#transport-mode-api).
 
 ## Features
 
 - Real-time `SceneCapture2D` capture → H.264 → **RTSP** (`rtsp://host:8554/cam0`)
+  and/or **WebRTC** publish over **WHIP** to any ingest (e.g. a LiveKit Ingress)
 - **Embedded RTSP server** (GStreamer `gst-rtsp-server`) — self-contained, no proxy
-- **Optional WebRTC publishing** over **WHIP** (additive — RTSP keeps working): the same
-  frames go to any WHIP ingest (e.g. a LiveKit Ingress) via `whipclientsink`, which
-  auto-encodes H.264 and runs congestion control for adaptive bitrate
-- Hardware (**NVENC**) or software (`x264enc`) encoding, selectable; the NVENC variant
-  is auto-picked (`nvautogpuh264enc` → `nvcudah264enc` → `nvh264enc`) with automatic
-  fallback to `x264enc` when no NVENC factory is available (e.g. GPU-less host)
+- **Port-free WebRTC mode** — run one actor per camera in a single process
+- Hardware (**NVENC**) or software (`x264enc`) encoding for RTSP, selectable; the NVENC
+  variant is auto-picked (`nvautogpuh264enc` → `nvcudah264enc` → `nvh264enc`) with
+  automatic fallback to `x264enc` when no NVENC factory is available (e.g. GPU-less host)
+- **Configurable WebRTC congestion-control window** (min / start / max bitrate) so a
+  fresh publish doesn't start blocky while GCC ramps
 - **Multiple UMG/Slate overlays** composited into the stream (stacked, add-order = z-order)
-- **Runtime resolution change** via in-place caps renegotiation (the session stays up;
-  the player recovers automatically after a brief glitch)
-- Encodes only while a client is connected (no GPU/CPU cost when nobody is watching)
+- **Runtime resolution change** via in-place caps renegotiation on both transports (the
+  session stays up; the viewer recovers automatically after a brief glitch)
+- Captures only while someone is consuming the stream — no GPU/CPU cost when idle
+- **Automatic WHIP retry** with capped exponential backoff (2 s → 30 s) when a publish
+  dies (ingest restart, network blip)
 - Blueprint and C++ API
 - Low-latency `zerolatency` tuning, regular SPS/PPS so late joiners decode quickly
 - Win64 and Linux
@@ -129,7 +154,7 @@ Windows 10+). `Build.cs` picks it up automatically on the next cross-build.
 > GStreamer libraries and element plugins installed at runtime — see
 > [Packaged / deployed builds](#packaged--deployed-builds).
 
-### WebRTC / WHIP (optional — only if you use `bEnableWebRtc`)
+### WebRTC / WHIP (optional — only if you use a WebRTC mode)
 
 WHIP publishing additionally needs the **`whipclientsink`** element (from
 [`gst-plugins-rs`](https://gitlab.freedesktop.org/gstreamer/gst-plugins-rs)) and the
@@ -157,20 +182,35 @@ If you use the overlay feature, add `"UMG"` to your module's `PrivateDependencyM
 
 ## Usage
 
-### Quick Start
+### Quick start — RTSP
 
 1. Place a **Scene Capture 2D** actor in your level (position/aim it).
-2. Place a **StreamManagerRTSP** actor (Place Actors → All Classes).
-3. Select it and set, in Details:
-   - `Capture Component` → your Scene Capture 2D
-   - `Frame Width` / `Frame Height` (default 1920×1080)
-   - `Server Port` (default 8554), `Mount Point` (default `/cam0`)
-   - `Target FPS` (30), `Target Bitrate Kbps` (8000)
-   - `Use Hardware Encoder` (NVENC; uncheck for `x264enc`)
-4. Press **Play**. Capture/encode starts automatically the moment a client connects
-   (you do **not** need to call capture each tick — the actor self-drives while a
-   client is watching).
+2. Place a **Stream Manager (RTSP / WebRTC)** actor (Place Actors → All Classes).
+3. In Details:
+   - **Stream → Source → Capture Component** → your Scene Capture 2D
+   - **Stream → Transport → Stream Mode** → `RTSP only` (the default)
+   - **Stream → Video** → `Frame Width` / `Frame Height` (1920×1080), `Target FPS` (30)
+   - **Stream → RTSP** → `Server Port` (8554), `Mount Point` (`/cam0`),
+     `Target Bitrate (kbps)` (8000), `Use Hardware Encoder (NVENC)`
+4. Press **Play**. Capture/encode starts the moment a client connects — you do **not**
+   need to call capture each tick; the actor self-drives while a client is watching.
 5. Open `rtsp://localhost:8554/cam0`.
+
+### Quick start — WebRTC (WHIP)
+
+1. Stand up a WHIP ingest (e.g. a [LiveKit](https://livekit.io/) Ingress) and get its
+   ingest URL **including the stream key**, e.g. `http://host:8080/w/<STREAM_KEY>`.
+2. Same actor setup as above, but:
+   - **Stream → Transport → Stream Mode** → `WebRTC (WHIP) only`
+   - **Stream → WebRTC → WHIP URL** → the URL from step 1
+   - optionally `WHIP Auth Token` and the `Min / Start / Max Bitrate (kbps)` window
+3. Press **Play**. The pipeline publishes continuously while enabled (no client gate)
+   and retries automatically if the ingest drops it.
+4. Watch on the SFU/media-server side. No RTSP port is bound in this mode, so you can
+   place one actor per camera in the same level.
+
+> For **both** transports, pick `RTSP + WebRTC (WHIP)` and fill in both sections. The
+> same captured frame is pushed to both pipelines zero-copy.
 
 ### Accessing the stream
 
@@ -206,6 +246,14 @@ StreamManagerRTSP->AddOverlayWidget(Hud);
 ```
 - The widget background must be transparent (alpha 0) so only its elements appear.
 - `OverlayRefreshInterval` (default 1) controls overlay GPU-readback frequency in frames.
+- Overlays work identically in every transport mode — they are composited into the
+  frame *before* it reaches either pipeline.
+- **Multi-camera:** give every stream manager its own widget instance. If the overlay
+  projects world positions onto the frame (labels, markers), project through *that*
+  actor's `SceneCapture2D` and frame size — nothing in the plugin ties overlays to the
+  player camera.
+- Widgets are only drawn while `IsStreaming()` is true, so an idle stream costs
+  nothing. Refresh their contents at your stream FPS rather than every engine tick.
 
 ### Runtime resolution change
 
@@ -215,74 +263,118 @@ players recover automatically after a short glitch (no reconnect). Dimensions ar
 clamped and rounded to even (H.264 requirement). No-op when unchanged. The change
 applies to the WebRTC/WHIP session too, if enabled.
 
-### WebRTC / WHIP publishing (optional)
+### WebRTC / WHIP publishing
 
-The same captured frames can be published over **WebRTC** using **WHIP**
-(WebRTC-HTTP Ingestion Protocol), *in addition* to RTSP. This is fully additive: RTSP
-keeps working exactly as before, and WebRTC stays off unless you enable it.
-
-Enable it on the `StreamManagerRTSP` actor:
-
-- `bEnableWebRtc` (default **false**) — turn on the WHIP publish.
-- `WhipUrl` — the full WHIP ingest URL **including the stream key**, e.g.
-  `http://host:8080/w/<STREAM_KEY>`. Empty disables the publish even when
-  `bEnableWebRtc` is `true`.
-
-```cpp
-S->bEnableWebRtc = true;
-S->WhipUrl       = TEXT("http://host:8080/w/<STREAM_KEY>");
-```
-
-Point `WhipUrl` at any WHIP-compatible ingest endpoint — for example a
-[LiveKit](https://livekit.io/) Ingress (its `provision.py` / `up.sh` prints the exact
-`http://host:8080/w/<KEY>` URL), or another WHIP server. Viewers subscribe on the
+WebRTC publishing uses **WHIP** (WebRTC-HTTP Ingestion Protocol): the engine is the
+*publisher*, your ingest is the server. Point `WhipUrl` at any WHIP-compatible
+endpoint — for example a [LiveKit](https://livekit.io/) Ingress (its `provision.py` /
+`up.sh` prints the exact `http://host:8080/w/<KEY>` URL). Viewers subscribe on the
 media-server / SFU side; the plugin only publishes.
+
+Settings (**Stream|WebRTC**):
+
+- `WhipUrl` — full ingest URL **including the stream key**. Empty disables the publish
+  even when the mode selects WebRTC.
+- `WhipAuthToken` — optional Bearer token, for ingests that take the key out-of-band.
+- `WebRtcMinBitrateKbps` / `WebRtcStartBitrateKbps` / `WebRtcMaxBitrateKbps`
+  (1000 / 3000 / 6000) — the congestion-control window. `Start` seeds the GCC
+  estimator so the first seconds aren't blocky; `Min` keeps a transient loss from
+  dropping the stream to a slideshow. Applied only when the installed
+  `whipclientsink` exposes those properties (older builds silently keep defaults).
+
+> `TargetBitrateKbps` and `bUseHardwareEncoder` are **RTSP-only** — the WebRTC path
+> uses `whipclientsink`'s own encoder and adapts its bitrate. That is why the Details
+> panel hides them in WebRTC-only mode.
 
 Behaviour notes:
 
 - Unlike RTSP — which encodes only while a client is connected — the WHIP pipeline
-  publishes **continuously** while enabled (a WHIP ingest has no "client connected"
-  signal to gate on). `IsStreaming()` is `true` when an RTSP client is connected **or**
-  WHIP is publishing, and it drives the capture cadence and overlay refresh.
+  publishes **continuously** while enabled. `IsStreaming()` is `true` when an RTSP
+  client is connected **or** WHIP is publishing, and it drives the capture cadence
+  and overlay refresh.
+- A publish that dies (ingest restart, 503 while ICE gathers, network blip) is
+  re-created automatically with capped exponential backoff (2 s → 4 s → … → 30 s).
+  `IsWebRtcPublishing()` reports the live state.
 - If `whipclientsink` / `webrtcbin` are missing, or the ingest rejects the connection,
-  WHIP fails and logs it — **RTSP is never affected**.
+  WHIP fails and logs it — in `RTSP + WebRTC` mode **RTSP is never affected**.
 - Pipeline: `appsrc(BGRA) → queue → videoconvert → whipclientsink`. `whipclientsink`
-  auto-encodes to H.264 and runs Google Congestion Control (adaptive bitrate), so the
-  plugin feeds it raw frames and never pre-encodes. See
-  [Requirements → WebRTC / WHIP](#webrtc--whip-optional--only-if-you-use-benablewebrtc).
+  auto-encodes to H.264 and runs Google Congestion Control, so the plugin feeds it raw
+  frames and never pre-encodes. See
+  [Requirements → WebRTC / WHIP](#webrtc--whip-optional--only-if-you-use-a-webrtc-mode).
+
+### Transport mode API
+
+`StreamMode` is the editor-facing selector. At runtime the two independent flags
+`bEnableRtsp` / `bEnableWebRtc` are the source of truth, so code written before the
+enum existed keeps working unchanged. Editing the mode writes the flags; the flags are
+read back into the mode on load and at `BeginPlay`. `GetStreamMode()` derives the
+answer from the flags on the spot and is always accurate.
+
+| Member | Purpose |
+|--------|---------|
+| `SetStreamMode(EScreenStreamMode)` | Preferred setter — writes both flags. Call before `BeginPlay`. |
+| `GetStreamMode()` | The mode implied by the current flags (honest even after direct flag writes). |
+| `GetRtspUrl(Host)` | `rtsp://Host:ServerPort/MountPoint`, or empty when RTSP is off. |
+| `HasClient()` | An RTSP client is connected. Always false without RTSP. |
+| `IsWebRtcPublishing()` | The WHIP pipeline is live (not merely enabled). |
+| `IsStreaming()` | Either of the above — "does anyone need frames right now". |
+
+`EScreenStreamMode`: `RtspOnly` (default), `WebRtcOnly`, `RtspAndWebRtc`, `Disabled`.
 
 ### C++ quick reference
 
 ```cpp
 #include "StreamManagerRTSP.h"
 
+// ── RTSP only ────────────────────────────────────────────────────────────────
 AStreamManagerRTSP* S = GetWorld()->SpawnActor<AStreamManagerRTSP>();
-S->CaptureComponent     = MySceneCapture2D;
-S->FrameWidth           = 1920;
-S->FrameHeight          = 1080;
-S->ServerPort           = 8554;
-S->MountPoint           = TEXT("/cam0");
-S->TargetFPS            = 30;
-S->TargetBitrateKbps    = 8000;
-S->bUseHardwareEncoder  = true;
-// (the actor starts its RTSP server in BeginPlay and self-drives capture)
+S->CaptureComponent    = MySceneCapture2D;
+S->SetStreamMode(EScreenStreamMode::RtspOnly);
+S->FrameWidth          = 1920;
+S->FrameHeight         = 1080;
+S->TargetFPS           = 30;
+S->ServerPort          = 8554;
+S->MountPoint          = TEXT("/cam0");
+S->TargetBitrateKbps   = 8000;
+S->bUseHardwareEncoder = true;
+// (BeginPlay starts the server and self-drives capture; nothing to tick)
+
+// ── WebRTC only — one actor per camera, no ports ─────────────────────────────
+AStreamManagerRTSP* W = GetWorld()->SpawnActorDeferred<AStreamManagerRTSP>(
+    AStreamManagerRTSP::StaticClass(), FTransform::Identity);
+W->CaptureComponent = MyOtherSceneCapture2D;
+W->SetStreamMode(EScreenStreamMode::WebRtcOnly);
+W->FrameWidth  = 1280;
+W->FrameHeight = 720;
+W->TargetFPS   = 30;
+W->WhipUrl     = TEXT("http://host:8080/w/<STREAM_KEY>");
+UGameplayStatics::FinishSpawningActor(W, FTransform::Identity);
 ```
 
 ## Configuration reference
 
-| Property | Type | Default | Description |
-|----------|------|---------|-------------|
-| `ServerPort` | int32 | 8554 | RTSP server TCP port |
-| `MountPoint` | FString | `/cam0` | RTSP path; URL = `rtsp://host:Port+MountPoint` |
-| `FrameWidth` / `FrameHeight` | int32 | 1920 / 1080 | Capture + stream resolution |
-| `TargetFPS` | int32 | 30 | Capture/stream frame rate |
-| `TargetBitrateKbps` | int32 | 8000 | Encoder target bitrate (kbps) |
-| `bUseHardwareEncoder` | bool | true | NVENC (auto-picked, see Features) vs `x264enc` |
-| `bEnableWebRtc` | bool | false | Also publish over WebRTC/WHIP (additive; RTSP untouched) |
-| `WhipUrl` | FString | (empty) | Full WHIP ingest URL incl. stream key, e.g. `http://host:8080/w/<KEY>` |
-| `CaptureComponent` | ASceneCapture2D* | null | Scene Capture 2D to stream |
-| `OverlayRefreshInterval` | int32 | 1 | Overlay GPU readback frequency (frames) |
-| `VerboseLogging` | bool | false | Verbose log output |
+Details-panel category → property. Sections marked *(RTSP)* / *(WebRTC)* are hidden by
+the Stream Mode you pick.
+
+| Category | Property | Type | Default | Description |
+|----------|----------|------|---------|-------------|
+| Source | `CaptureComponent` | ASceneCapture2D* | null | Scene Capture 2D to stream (required) |
+| Transport | `StreamMode` | enum | `RtspOnly` | RTSP only / WebRTC only / both / disabled |
+| Transport | `bEnableRtsp` | bool | true | Resolved flag read at `BeginPlay` — read-only in the panel (Advanced), writable from code |
+| Transport | `bEnableWebRtc` | bool | false | Resolved flag read at `BeginPlay` — read-only in the panel (Advanced), writable from code |
+| Video | `FrameWidth` / `FrameHeight` | int32 | 1920 / 1080 | Capture + stream resolution (even numbers) |
+| Video | `TargetFPS` | int32 | 30 | Capture / publish cadence |
+| RTSP | `ServerPort` | int32 | 8554 | TCP port bound by the embedded server |
+| RTSP | `MountPoint` | FString | `/cam0` | Path; URL = `rtsp://host:Port+MountPoint` |
+| RTSP | `TargetBitrateKbps` | int32 | 8000 | H.264 encoder target bitrate (**RTSP only**) |
+| RTSP | `bUseHardwareEncoder` | bool | true | NVENC (auto-picked) vs `x264enc` (**RTSP only**) |
+| WebRTC | `WhipUrl` | FString | (empty) | Full WHIP ingest URL incl. stream key |
+| WebRTC | `WhipAuthToken` | FString | (empty) | Optional Bearer token (`signaller::auth-token`) |
+| WebRTC | `WebRtcMinBitrateKbps` | int32 | 1000 | Congestion-control floor |
+| WebRTC | `WebRtcStartBitrateKbps` | int32 | 3000 | Seed bitrate — skips the slow GCC ramp |
+| WebRTC | `WebRtcMaxBitrateKbps` | int32 | 6000 | Congestion-control ceiling |
+| Overlay | `OverlayRefreshInterval` | int32 | 1 | Overlay GPU readback frequency (frames) |
+| Diagnostics | `VerboseLogging` | bool | false | Verbose log output |
 
 ## Troubleshooting
 
@@ -293,9 +385,15 @@ S->bUseHardwareEncoder  = true;
   plugins (`lib/gstreamer-1.0`) aren't on the search path. The plugin resolves this
   automatically (staged folder, then `GSTREAMER_1_0_ROOT_MSVC_X86_64`); if it still
   fails, set `GST_PLUGIN_PATH` to `…\msvc_x86_64\lib\gstreamer-1.0` and restart.
-- **`gst_rtsp_server_attach failed (port in use)`** — change `ServerPort`.
+- **`gst_rtsp_server_attach failed (port in use)`** — two managers are binding the same
+  `ServerPort`. Give each its own port, or switch the extra ones to
+  `WebRTC (WHIP) only`, which binds no port at all.
+- **Log: "Both transports are off (Stream Mode = Disabled)"** — the mode is `Disabled`,
+  or both `bEnableRtsp` and `bEnableWebRtc` were set to false in code.
 - **Black / no frames** — ensure the `SceneCapture2D` renders each frame
   (`bCaptureEveryFrame`); the plugin sets it, but a custom capture setup may override it.
+  Note the plugin deliberately keeps the capture off while nothing is consuming the
+  stream (`IsStreaming()` false), so an idle stream showing black is expected.
 - **NVENC errors / no NVIDIA GPU** — the producer auto-falls back to `x264enc` when no
   NVENC factory is found; force software with `bUseHardwareEncoder = false`. Legacy
   `nvh264enc` may fail at runtime on recent drivers (5xx+) with *"Selected preset not
@@ -304,10 +402,16 @@ S->bUseHardwareEncoder  = true;
 - **Logs** — `Log LogStreamRTSP Verbose` in the console (WebRTC lines are tagged `[WHIP]`).
 - **WebRTC: "pipeline missing appsrc 'src' or 'whip' sink — is whipclientsink installed?"**
   — `whipclientsink` (`gst-plugins-rs`) or `webrtcbin` (`gst-plugins-bad`) isn't installed
-  or isn't on the plugin search path (see [Requirements → WebRTC](#webrtc--whip-optional--only-if-you-use-benablewebrtc)). RTSP is unaffected.
+  or isn't on the plugin search path (see [Requirements → WebRTC](#webrtc--whip-optional--only-if-you-use-a-webrtc-mode)). RTSP is unaffected.
 - **WebRTC: nothing appears at the viewer / "WHIP pipeline error … 503 … ICE"** — the WHIP
   ingest isn't reachable or isn't provisioned: check `WhipUrl`, the ingest server, and that
-  the media UDP ports are open end-to-end. RTSP is unaffected.
+  the media UDP ports are open end-to-end. The publish is retried automatically (2 s → 30 s
+  backoff), so watch for repeating "WHIP publish retry" lines. RTSP is unaffected.
+- **WebRTC: "WebRTC is enabled but WHIP URL is empty"** — the mode selects WebRTC but
+  `WhipUrl` was never set. Nothing is published until it is.
+- **WebRTC: first seconds are blocky** — raise `WebRtcStartBitrateKbps`. If it never
+  improves, your `whipclientsink` build may not expose the bitrate properties (they are
+  applied only when present) — check `gst-inspect-1.0 whipclientsink | grep bitrate`.
 
 ## Packaged / deployed builds
 
