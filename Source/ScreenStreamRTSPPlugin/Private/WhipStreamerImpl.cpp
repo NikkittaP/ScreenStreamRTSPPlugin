@@ -189,9 +189,55 @@ struct FWhipGstState
 	std::mutex   AppSrcMutex;
 	GstElement*  AppSrc = nullptr;       // appsrc of the live pipeline (ref-held)
 	uint64_t     FrameCount = 0;
+
+	// WebRTC peer-connection tracking (written from webrtcbin's threads).
+	std::atomic<bool> bPeerConnected{false};   // reached CONNECTED at least once
+	std::atomic<bool> bPeerFailed{false};      // reached FAILED → bus loop tears down
 };
 
+namespace
+{
+	// GstWebRTCPeerConnectionState values (gst/webrtc/webrtc_fwd.h). Kept as
+	// literals so this TU does not need the gstreamer-webrtc headers/lib.
+	constexpr int kPeerStateConnected = 2;
+	constexpr int kPeerStateFailed    = 4;
+
+	void OnPeerConnectionState(GObject* WebRtcBin, GParamSpec* /*Pspec*/, gpointer UserData)
+	{
+		FWhipGstState* I = static_cast<FWhipGstState*>(UserData);
+		gint State = 0;
+		g_object_get(WebRtcBin, "connection-state", &State, nullptr);
+		if (State == kPeerStateConnected)
+		{
+			if (!I->bPeerConnected.exchange(true))
+			{
+				LogMsg(0, "WHIP peer connection CONNECTED.");
+			}
+		}
+		else if (State == kPeerStateFailed)
+		{
+			LogMsg(1, "WHIP peer connection FAILED; tearing the session down for retry.");
+			I->bPeerFailed.store(true);
+		}
+	}
+
+	void OnConsumerAdded(GstElement* /*Sink*/, gchar* PeerId, GstElement* WebRtcBin, gpointer UserData)
+	{
+		LogMsg(0, "WHIP session created (peer %s); watching connection state.", PeerId ? PeerId : "?");
+		if (WebRtcBin)
+		{
+			g_signal_connect(WebRtcBin, "notify::connection-state",
+				G_CALLBACK(OnPeerConnectionState), UserData);
+		}
+	}
+}
+
 FWhipStreamerImpl::FWhipStreamerImpl() = default;
+
+bool FWhipStreamerImpl::IsPeerConnected() const
+{
+	return P != nullptr && P->bPeerConnected.load();
+}
 
 FWhipStreamerImpl::~FWhipStreamerImpl()
 {
@@ -293,6 +339,20 @@ bool FWhipStreamerImpl::Start(const FSettings& InSettings)
 				SetUintIfPresent(Whip, "start-bitrate", KbpsToBps(I->Settings.StartBitrateKbps));
 				SetUintIfPresent(Whip, "max-bitrate",   KbpsToBps(I->Settings.MaxBitrateKbps));
 
+				// Peer-connection watchdog hook: webrtcsink emits consumer-added
+				// with the session's webrtcbin; we follow its connection-state.
+				// Without the signal (old plugin) report "connected" so the
+				// caller's stuck-session watchdog never fires spuriously.
+				if (g_signal_lookup("consumer-added", G_OBJECT_TYPE(Whip)) != 0)
+				{
+					g_signal_connect(Whip, "consumer-added", G_CALLBACK(OnConsumerAdded), I);
+				}
+				else
+				{
+					LogMsg(1, "whipclientsink has no 'consumer-added' signal; stuck-session watchdog disabled.");
+					I->bPeerConnected.store(true);
+				}
+
 				std::lock_guard<std::mutex> Lock(I->AppSrcMutex);
 				I->AppSrc = AppSrc;   // keep the ref returned by get_by_name
 				I->FrameCount = 0;
@@ -338,6 +398,12 @@ bool FWhipStreamerImpl::Start(const FSettings& InSettings)
 			GstBus* Bus = gst_element_get_bus(I->Pipeline);
 			while (!I->bStopThread.load())
 			{
+				if (I->bPeerFailed.load())
+				{
+					bRunning.store(false);   // caller's Tick retry re-creates the session
+					break;
+				}
+
 				GstMessage* Msg = gst_bus_timed_pop_filtered(Bus, 100 * GST_MSECOND,
 					(GstMessageType)(GST_MESSAGE_ERROR | GST_MESSAGE_EOS | GST_MESSAGE_WARNING));
 				if (!Msg)

@@ -356,6 +356,15 @@ protected:
 	static constexpr float WhipRetryDelayInitial = 2.0f;
 	static constexpr float WhipRetryDelayMax     = 30.0f;
 
+	// ── WHIP stuck-session watchdog ──────────────────────────────────────────
+	// A whipclientsink session can hang before ICE gathering / the WHIP POST
+	// (seen when several rigs start at the same instant) WITHOUT a bus error,
+	// so IsRunning() stays true and the retry above never fires. If the peer
+	// connection has not reached CONNECTED within WhipConnectTimeout seconds of
+	// the start, the publisher is restarted.
+	float WhipConnectElapsed = 0.0f;    // seconds since the current session started
+	static constexpr float WhipConnectTimeout = 15.0f;
+
 	// Completed-readback queue (newest frame wins; stale frames are dropped).
 	TQueue<FRenderRequestStreamRTSPStruct*> RenderRequestQueue;
 	std::atomic<int32> QueueSize{0};

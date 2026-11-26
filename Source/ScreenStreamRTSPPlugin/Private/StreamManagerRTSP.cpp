@@ -293,6 +293,7 @@ bool AStreamManagerRTSP::StartWhipPublisher()
 	// Fresh publish is up — reset the backoff so the NEXT failure starts small.
 	WhipRetryDelay     = 0.0f;
 	WhipRetryCountdown = 0.0f;
+	WhipConnectElapsed = 0.0f;   // arm the stuck-session watchdog
 	return true;
 }
 
@@ -381,6 +382,22 @@ void AStreamManagerRTSP::Tick(float DeltaTime)
 				// On success StartWhipPublisher() reset the backoff to 0; if the
 				// publish dies again later, the branch above re-arms from 2s.
 			}
+		}
+	}
+	else if (bEnableWebRtc && WhipStreamerImpl != nullptr && WhipStreamerImpl->IsRunning() &&
+		!WhipStreamerImpl->IsPeerConnected())
+	{
+		// ── Stuck-session watchdog ───────────────────────────────────────────
+		// Running but never connected: the session hung in negotiation (no
+		// error is ever posted). Restart it; a failed restart falls through to
+		// the backoff retry above on the next tick.
+		WhipConnectElapsed += DeltaTime;
+		if (WhipConnectElapsed >= WhipConnectTimeout)
+		{
+			UE_LOG(LogStreamRTSP, Warning,
+				TEXT("WHIP session not connected after %.0fs (url=%s); restarting publisher."),
+				WhipConnectElapsed, *WhipUrl);
+			StartWhipPublisher();
 		}
 	}
 

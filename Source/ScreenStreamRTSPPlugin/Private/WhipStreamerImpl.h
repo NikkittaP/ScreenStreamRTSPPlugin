@@ -91,6 +91,14 @@ public:
 	// or EOS (so the frame producer can stop feeding it). Thread-safe.
 	bool IsRunning() const { return bRunning.load(); }
 
+	// True once the WebRTC peer connection behind the WHIP session has reached
+	// CONNECTED at least once. A session can stay "running" (no bus error) yet
+	// hang before ICE gathering / the WHIP POST — callers use this with a
+	// timeout to detect and restart such stuck sessions. If the sink does not
+	// expose the "consumer-added" signal this reports true (watchdog disabled).
+	// Thread-safe.
+	bool IsPeerConnected() const;
+
 private:
 	FWhipGstState* P = nullptr;   // GStreamer objects; owned by this instance
 	std::atomic<bool> bRunning{false};
