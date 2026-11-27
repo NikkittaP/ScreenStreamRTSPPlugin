@@ -339,6 +339,31 @@ bool FWhipStreamerImpl::Start(const FSettings& InSettings)
 				SetUintIfPresent(Whip, "start-bitrate", KbpsToBps(I->Settings.StartBitrateKbps));
 				SetUintIfPresent(Whip, "max-bitrate",   KbpsToBps(I->Settings.MaxBitrateKbps));
 
+				// Codec restriction: both must be set before PLAYING (video-caps is
+				// "changeable only in NULL or READY state").
+				if (!I->Settings.VideoCaps.empty() &&
+					g_object_class_find_property(G_OBJECT_GET_CLASS(Whip), "video-caps"))
+				{
+					if (GstCaps* Caps = gst_caps_from_string(I->Settings.VideoCaps.c_str()))
+					{
+						g_object_set(Whip, "video-caps", Caps, nullptr);
+						gst_caps_unref(Caps);
+						LogMsg(0, "WHIP video-caps: %s", I->Settings.VideoCaps.c_str());
+					}
+					else
+					{
+						LogMsg(1, "WHIP video-caps '%s' does not parse; offering all codecs.",
+							I->Settings.VideoCaps.c_str());
+					}
+				}
+				if (g_object_class_find_property(G_OBJECT_GET_CLASS(Whip), "stun-server"))
+				{
+					g_object_set(Whip, "stun-server",
+						I->Settings.StunServer.empty() ? nullptr : I->Settings.StunServer.c_str(), nullptr);
+					LogMsg(0, "WHIP stun-server: %s",
+						I->Settings.StunServer.empty() ? "(none)" : I->Settings.StunServer.c_str());
+				}
+
 				// Peer-connection watchdog hook: webrtcsink emits consumer-added
 				// with the session's webrtcbin; we follow its connection-state.
 				// Without the signal (old plugin) report "connected" so the

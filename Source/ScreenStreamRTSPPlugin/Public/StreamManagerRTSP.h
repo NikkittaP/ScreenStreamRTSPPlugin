@@ -223,6 +223,24 @@ public:
 			EditConditionHides))
 	int32 WebRtcMaxBitrateKbps = 6000;
 
+	/** Codec(s) offered over WHIP (GStreamer caps, ';'-separated). H.264 is
+	 *  encoded on NVENC; without a restriction LiveKit picks software VP8.
+	 *  Empty = offer every codec the sink has. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stream|WebRTC",
+		meta = (DisplayName = "Video Codec Caps",
+			EditCondition = "StreamMode == EScreenStreamMode::WebRtcOnly || StreamMode == EScreenStreamMode::RtspAndWebRtc",
+			EditConditionHides))
+	FString WebRtcVideoCaps = TEXT("video/x-h264");
+
+	/** STUN server for WHIP ICE gathering (stun://host:port). Empty = none:
+	 *  gathering then finishes at once, and the ingress still learns our address.
+	 *  Set one only if a network really needs server-reflexive candidates. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stream|WebRTC",
+		meta = (DisplayName = "STUN Server",
+			EditCondition = "StreamMode == EScreenStreamMode::WebRtcOnly || StreamMode == EScreenStreamMode::RtspAndWebRtc",
+			EditConditionHides))
+	FString WebRtcStunServer;
+
 	// ══ 6. Overlay ═══════════════════════════════════════════════════════════
 	// Any number of UMG widgets can be alpha-composited into the stream. They are
 	// rendered off-screen at the frame size — do NOT add them to the viewport, and
@@ -363,7 +381,8 @@ protected:
 	// connection has not reached CONNECTED within WhipConnectTimeout seconds of
 	// the start, the publisher is restarted.
 	float WhipConnectElapsed = 0.0f;    // seconds since the current session started
-	static constexpr float WhipConnectTimeout = 15.0f;
+	// A healthy session connects in ~1-2 s (local) / ~3 s (internet).
+	static constexpr float WhipConnectTimeout = 8.0f;
 
 	// Completed-readback queue (newest frame wins; stale frames are dropped).
 	TQueue<FRenderRequestStreamRTSPStruct*> RenderRequestQueue;

@@ -53,6 +53,19 @@ public:
 		int         MinBitrateKbps   = 1000;
 		int         StartBitrateKbps = 3000;
 		int         MaxBitrateKbps   = 6000;
+		// Codec(s) offered in the WHIP SDP (whipclientsink video-caps), e.g.
+		// "video/x-h264" or "video/x-h264;video/x-vp8". Left unset, the sink
+		// offers every codec it has and LiveKit picks VP8, which is software-only
+		// (vp8enc): high CPU, low fps, and a slower start because webrtcsink runs
+		// encoder discovery for every codec. H.264 lands on NVENC (nvh264enc).
+		// Empty = whipclientsink default (all codecs).
+		std::string VideoCaps = "video/x-h264";
+		// STUN server for ICE gathering ("stun://host:port"). WHIP does not
+		// trickle, so the POST waits until gathering finishes; the sink's default
+		// (stun.l.google.com) costs seconds and can stall the session entirely.
+		// Not needed to reach a public or local ingress (it learns our address
+		// as a peer-reflexive candidate). Empty = no STUN.
+		std::string StunServer;
 	};
 
 	// Level: 0=Log, 1=Warning, 2=Error, 3=Verbose. Msg is UTF-8.

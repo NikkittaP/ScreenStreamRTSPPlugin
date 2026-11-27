@@ -282,6 +282,8 @@ bool AStreamManagerRTSP::StartWhipPublisher()
 	WhipSettings.MinBitrateKbps   = WebRtcMinBitrateKbps;
 	WhipSettings.StartBitrateKbps = WebRtcStartBitrateKbps;
 	WhipSettings.MaxBitrateKbps   = WebRtcMaxBitrateKbps;
+	WhipSettings.VideoCaps        = TCHAR_TO_UTF8(*WebRtcVideoCaps);
+	WhipSettings.StunServer       = TCHAR_TO_UTF8(*WebRtcStunServer);
 
 	if (!WhipStreamerImpl->Start(WhipSettings))
 	{
