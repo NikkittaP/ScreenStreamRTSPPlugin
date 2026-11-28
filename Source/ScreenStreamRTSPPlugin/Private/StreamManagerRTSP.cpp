@@ -704,15 +704,26 @@ void AStreamManagerRTSP::SetStreamResolution(int32 NewWidth, int32 NewHeight)
 	FrameHeight = NewHeight;
 	UpdateRenderTargetAfterFrameSizeChanged();
 
-	// 3) Renegotiate the live caps on both pipelines (each session stays alive;
-	//    the player/viewer recovers on the forced keyframe).
+	// 3) RTSP renegotiates the live caps (the session stays alive and the player
+	//    recovers on the forced keyframe); WHIP restarts or renegotiates per
+	//    bRestartWhipOnResize.
 	if (StreamerImpl)
 	{
 		StreamerImpl->SetResolution(NewWidth, NewHeight);
 	}
 	if (WhipStreamerImpl)
 	{
-		WhipStreamerImpl->SetResolution(NewWidth, NewHeight);
+		if (bRestartWhipOnResize)
+		{
+			// A fresh session publishes the new size from its first frame. If the
+			// restart fails, the Tick retry brings it back with backoff.
+			UE_LOG(LogStreamRTSP, Log, TEXT("Restarting WHIP publish at %dx%d"), NewWidth, NewHeight);
+			StartWhipPublisher();
+		}
+		else
+		{
+			WhipStreamerImpl->SetResolution(NewWidth, NewHeight);
+		}
 	}
 }
 

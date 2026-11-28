@@ -232,6 +232,17 @@ public:
 			EditConditionHides))
 	FString WebRtcVideoCaps = TEXT("video/x-h264");
 
+	/** What SetStreamResolution() does to the WHIP publish. true = restart the
+	 *  publisher at the new size (the viewer gets a fresh track at the new
+	 *  resolution after ~1 s); false = renegotiate the live appsrc caps in place,
+	 *  which webrtcsink does not reliably pass to the remote side. RTSP is always
+	 *  renegotiated in place. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Stream|WebRTC",
+		meta = (DisplayName = "Restart WHIP On Resize",
+			EditCondition = "StreamMode == EScreenStreamMode::WebRtcOnly || StreamMode == EScreenStreamMode::RtspAndWebRtc",
+			EditConditionHides))
+	bool bRestartWhipOnResize = true;
+
 	/** STUN server for WHIP ICE gathering (stun://host:port). Empty = none:
 	 *  gathering then finishes at once, and the ingress still learns our address.
 	 *  Set one only if a network really needs server-reflexive candidates. */
@@ -311,10 +322,10 @@ public:
 	void UpdateRenderTargetAfterFrameSizeChanged();
 
 	/** Change the capture + stream resolution at runtime (e.g. to match the active
-	 *  sensor). Resizes the render target, discards stale readbacks, and renegotiates
-	 *  the live caps on *both* transports so sessions stay connected and viewers
-	 *  auto-recover on the next keyframe. Dimensions are clamped and rounded to
-	 *  even (H.264). No-op if unchanged. */
+	 *  sensor). Resizes the render target, discards stale readbacks, renegotiates
+	 *  the live RTSP caps (clients recover on the next keyframe) and restarts the
+	 *  WHIP publish at the new size (see bRestartWhipOnResize). Dimensions are
+	 *  clamped and rounded to even (H.264). No-op if unchanged. */
 	UFUNCTION(BlueprintCallable, Category = "Stream|Video")
 	void SetStreamResolution(int32 NewWidth, int32 NewHeight);
 
