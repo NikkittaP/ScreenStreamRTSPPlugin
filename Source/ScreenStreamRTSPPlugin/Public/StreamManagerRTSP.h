@@ -384,6 +384,13 @@ protected:
 	float WhipRetryDelay      = 0.0f;   // current backoff (0 → not scheduled)
 	static constexpr float WhipRetryDelayInitial = 2.0f;
 	static constexpr float WhipRetryDelayMax     = 30.0f;
+	// Backoff for the NEXT outage. Survives a successful Start(): a publish that
+	// "starts" but dies within seconds (e.g. NVENC out of sessions → codec
+	// discovery fails every time) must keep backing off instead of restarting
+	// every 2 s forever. Cleared only after WhipHealthyResetSec of CONNECTED.
+	float WhipNextBackoff     = 0.0f;
+	float WhipHealthyElapsed  = 0.0f;   // seconds the current session has been connected
+	static constexpr float WhipHealthyResetSec = 20.0f;
 
 	// ── WHIP stuck-session watchdog ──────────────────────────────────────────
 	// A whipclientsink session can hang before ICE gathering / the WHIP POST

@@ -149,6 +149,32 @@ namespace
 #endif
 	}
 
+	// Linux: distros don't package gst-plugins-rs, so whipclientsink (rswebrtc) and
+	// rtpgccbwe (rsrtp) are built on the host by Scripts/build-gst-webrtc-plugins.sh
+	// into <exe dir>/gstreamer-1.0 — next to the binary, not into the system. The
+	// system plugin dir is still searched as usual; this only ADDS that folder.
+	// Done after gst_init (scan_path works on a live registry), so it also works
+	// when the RTSP TU initialised GStreamer first.
+	static void ScanBundledLinuxPlugins()
+	{
+#if defined(__linux__)
+		namespace fs = std::filesystem;
+		std::error_code Ec;
+		const fs::path Exe = fs::read_symlink("/proc/self/exe", Ec);
+		if (Ec)
+		{
+			return;
+		}
+		const fs::path Dir = Exe.parent_path() / "gstreamer-1.0";
+		if (!fs::is_directory(Dir, Ec))
+		{
+			return;
+		}
+		const bool bChanged = gst_registry_scan_path(gst_registry_get(), Dir.c_str());
+		LogMsg(0, "Bundled GStreamer plugins: %s%s", Dir.c_str(), bChanged ? " (registry updated)" : "");
+#endif
+	}
+
 	void EnsureGstInit()
 	{
 		static std::once_flag Once;
@@ -167,6 +193,7 @@ namespace
 				guint Major = 0, Minor = 0, Micro = 0, Nano = 0;
 				gst_version(&Major, &Minor, &Micro, &Nano);
 				LogMsg(0, "GStreamer initialised (%u.%u.%u)", Major, Minor, Micro);
+				ScanBundledLinuxPlugins();
 			}
 		});
 	}
@@ -385,7 +412,8 @@ bool FWhipStreamerImpl::Start(const FSettings& InSettings)
 			else
 			{
 				LogMsg(2, "WHIP pipeline missing appsrc 'src' or 'whip' sink — "
-					"is whipclientsink installed? (gst-inspect-1.0 whipclientsink)");
+					"is whipclientsink installed? (gst-inspect-1.0 whipclientsink; "
+					"on Linux run Scripts/build-gst-webrtc-plugins.sh)");
 				if (AppSrc) { gst_object_unref(AppSrc); }
 				bOk = false;
 			}

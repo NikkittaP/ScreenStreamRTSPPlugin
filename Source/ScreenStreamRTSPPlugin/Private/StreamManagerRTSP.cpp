@@ -292,10 +292,13 @@ bool AStreamManagerRTSP::StartWhipPublisher()
 		return false;
 	}
 
-	// Fresh publish is up — reset the backoff so the NEXT failure starts small.
+	// Fresh publish is up — disarm the pending retry. WhipNextBackoff is kept:
+	// it is cleared only once this session stays connected (see Tick), so a
+	// publish that dies right after starting keeps backing off.
 	WhipRetryDelay     = 0.0f;
 	WhipRetryCountdown = 0.0f;
 	WhipConnectElapsed = 0.0f;   // arm the stuck-session watchdog
+	WhipHealthyElapsed = 0.0f;
 	return true;
 }
 
@@ -364,8 +367,9 @@ void AStreamManagerRTSP::Tick(float DeltaTime)
 	{
 		if (WhipRetryDelay <= 0.0f)
 		{
-			WhipRetryDelay     = WhipRetryDelayInitial;
-			WhipRetryCountdown = WhipRetryDelayInitial;
+			WhipRetryDelay     = WhipNextBackoff > 0.0f ? WhipNextBackoff : WhipRetryDelayInitial;
+			WhipRetryCountdown = WhipRetryDelay;
+			WhipNextBackoff    = FMath::Min(WhipRetryDelay * 2.0f, WhipRetryDelayMax);
 			UE_LOG(LogStreamRTSP, Warning,
 				TEXT("WHIP publish is down (url=%s); retrying in %.0fs."), *WhipUrl, WhipRetryDelay);
 		}
@@ -380,9 +384,11 @@ void AStreamManagerRTSP::Tick(float DeltaTime)
 					// Start() itself failed — schedule the next attempt, backed off.
 					WhipRetryDelay     = FMath::Min(WhipRetryDelay * 2.0f, WhipRetryDelayMax);
 					WhipRetryCountdown = WhipRetryDelay;
+					WhipNextBackoff    = FMath::Min(WhipRetryDelay * 2.0f, WhipRetryDelayMax);
 				}
-				// On success StartWhipPublisher() reset the backoff to 0; if the
-				// publish dies again later, the branch above re-arms from 2s.
+				// On success the retry is disarmed; if the publish dies again
+				// before WhipHealthyResetSec connected, the branch above re-arms
+				// with WhipNextBackoff (4s, 8s, … 30s), not from 2s.
 			}
 		}
 	}
@@ -400,6 +406,17 @@ void AStreamManagerRTSP::Tick(float DeltaTime)
 				TEXT("WHIP session not connected after %.0fs (url=%s); restarting publisher."),
 				WhipConnectElapsed, *WhipUrl);
 			StartWhipPublisher();
+		}
+	}
+	else if (bEnableWebRtc && WhipStreamerImpl != nullptr && WhipStreamerImpl->IsRunning() &&
+		WhipNextBackoff > 0.0f)
+	{
+		// Connected: once it has stayed up long enough, the next outage
+		// starts from the short delay again.
+		WhipHealthyElapsed += DeltaTime;
+		if (WhipHealthyElapsed >= WhipHealthyResetSec)
+		{
+			WhipNextBackoff = 0.0f;
 		}
 	}
 
