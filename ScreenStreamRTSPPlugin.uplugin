@@ -1,7 +1,7 @@
 {
 	"FileVersion": 3,
-	"Version": 4,
-	"VersionName": "1.4.0",
+	"Version": 5,
+	"VersionName": "1.5.0",
 	"FriendlyName": "ScreenStreamRTSPPlugin",
 	"Description": "Streams a SceneCapture2D over RTSP and/or WebRTC (WHIP). RTSP is served by an embedded GStreamer rtsp-server (no external media server); WebRTC publishes to any WHIP ingest and binds no port, so many cameras can stream from one process. Pick a mode per actor: RTSP only, WebRTC only, or both. Sibling of ScreenStreamMJPEGPlugin.",
 	"Category": "Streaming",
