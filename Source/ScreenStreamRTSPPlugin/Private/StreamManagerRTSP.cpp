@@ -446,8 +446,12 @@ void AStreamManagerRTSP::Tick(float DeltaTime)
 			Capture->bCaptureEveryFrame = bEveryFrame;
 		}
 		// Manual captures keep no view state unless asked to: without it TAA
-		// history and auto-exposure restart on every frame.
-		Capture->bAlwaysPersistRenderingState = bManualCapture;
+		// history and auto-exposure restart on every frame. Only ever turned on,
+		// never forced off, so a value the user set on the capture is kept.
+		if (bManualCapture && !Capture->bAlwaysPersistRenderingState)
+		{
+			Capture->bAlwaysPersistRenderingState = true;
+		}
 	}
 
 	const float Interval = 1.0f / FMath::Max(1, TargetFPS);
