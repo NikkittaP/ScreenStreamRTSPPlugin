@@ -60,6 +60,8 @@ directly from C++/Blueprint still works exactly as before — see
 - **Runtime resolution change** — RTSP renegotiates caps in place (the session stays up);
   WHIP restarts the publish at the new size by default (`bRestartWhipOnResize`)
 - Captures only while someone is consuming the stream — no GPU/CPU cost when idle
+- Keeps streaming when the game viewport skips world rendering
+  (`UGameViewportClient::bDisableWorldRendering`), e.g. a headless/monitor-only window
 - **WebRTC codec pinned to H.264 by default** (`WebRtcVideoCaps`) so the WHIP path is
   hardware-encoded instead of the ingest picking software VP8
 - **Self-healing WHIP publish**: automatic retry with capped exponential backoff
@@ -440,6 +442,11 @@ the Stream Mode you pick.
   (`bCaptureEveryFrame`); the plugin sets it, but a custom capture setup may override it.
   Note the plugin deliberately keeps the capture off while nothing is consuming the
   stream (`IsStreaming()` false), so an idle stream showing black is expected.
+- **Stream frozen after setting `bDisableWorldRendering`** — `bCaptureEveryFrame`
+  captures are only rendered while the game viewport renders the world. The plugin
+  detects the flag and calls `CaptureScene()` itself at `TargetFPS` (and turns on
+  `bAlwaysPersistRenderingState` so TAA/auto-exposure keep their history). A custom
+  capture driven outside this actor has to do the same.
 - **NVENC errors / no NVIDIA GPU** — the producer auto-falls back to `x264enc` when no
   NVENC factory is found; force software with `bUseHardwareEncoder = false`. Legacy
   `nvh264enc` may fail at runtime on recent drivers (5xx+) with *"Selected preset not
@@ -521,6 +528,8 @@ For WebRTC/WHIP also install `gstreamer1.0-nice` and build `whipclientsink` into
   backoff that survives short-lived sessions, WHIP restart on resolution change
   (`bRestartWhipOnResize`). Linux: `<binary dir>/gstreamer-1.0` is scanned at startup;
   `Scripts/build-gst-webrtc-plugins.sh` builds `whipclientsink`/`rtpgccbwe` there.
+  Capture: SceneCapture is rendered manually when the viewport has
+  `bDisableWorldRendering` set (contributed by @fl32000).
 - **1.4.0** — explicit `StreamMode` selector and mode-aware Details panel;
   `bEnableRtsp` toggle for WHIP-only actors; WHIP auto-retry with capped backoff;
   congestion-control bitrate window.
