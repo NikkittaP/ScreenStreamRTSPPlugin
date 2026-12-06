@@ -9,6 +9,7 @@ DEFINE_LOG_CATEGORY(LogStreamRTSP);
 
 #include "Runtime/Engine/Classes/Engine/Engine.h"
 #include "Engine/SceneCapture2D.h"
+#include "Engine/GameViewportClient.h"
 #include "Components/SceneCaptureComponent2D.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "TextureResource.h"
@@ -425,17 +426,31 @@ void AStreamManagerRTSP::Tick(float DeltaTime)
 	// watching, OR the WHIP pipeline is publishing (it has no per-client gate).
 	const bool bNeedFrames = IsStreaming();
 
+	// bCaptureEveryFrame captures are rendered by USceneCaptureComponent::
+	// UpdateDeferredCaptures, which the engine calls only from
+	// BeginRenderingViewFamily, i.e. while the game viewport renders the world.
+	// With UGameViewportClient::bDisableWorldRendering that never happens, so
+	// render the capture ourselves (CaptureScene) at the stream cadence below.
+	const UGameViewportClient* Viewport = GetWorld() ? GetWorld()->GetGameViewport() : nullptr;
+	const bool bManualCapture = Viewport && Viewport->bDisableWorldRendering;
+
 	// Gate the SceneCapture render itself, not just the readback: with
 	// bCaptureEveryFrame stuck on, the capture costs a full extra scene render
 	// per engine frame even with zero consumers (measured: "idle" ~= "rtsp").
-	if (IsValid(CaptureComponent))
+	USceneCaptureComponent2D* Capture = IsValid(CaptureComponent) ? CaptureComponent->GetCaptureComponent2D() : nullptr;
+	if (Capture)
 	{
-		if (USceneCaptureComponent2D* Capture = CaptureComponent->GetCaptureComponent2D())
+		const bool bEveryFrame = bNeedFrames && !bManualCapture;
+		if (Capture->bCaptureEveryFrame != bEveryFrame)
 		{
-			if (Capture->bCaptureEveryFrame != bNeedFrames)
-			{
-				Capture->bCaptureEveryFrame = bNeedFrames;
-			}
+			Capture->bCaptureEveryFrame = bEveryFrame;
+		}
+		// Manual captures keep no view state unless asked to: without it TAA
+		// history and auto-exposure restart on every frame. Only ever turned on,
+		// never forced off, so a value the user set on the capture is kept.
+		if (bManualCapture && !Capture->bAlwaysPersistRenderingState)
+		{
+			Capture->bAlwaysPersistRenderingState = true;
 		}
 	}
 
@@ -451,6 +466,10 @@ void AStreamManagerRTSP::Tick(float DeltaTime)
 		if (CaptureAccumulator >= Interval)
 		{
 			CaptureAccumulator -= Interval;
+			if (bManualCapture && Capture)
+			{
+				Capture->CaptureScene();   // enqueued before the readback below
+			}
 			CaptureNonBlocking();
 		}
 	}
