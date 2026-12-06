@@ -23,7 +23,7 @@ public class ScreenStreamRTSPPlugin : ModuleRules
 
 	public ScreenStreamRTSPPlugin(ReadOnlyTargetRules Target) : base(Target)
 	{
-		// C++20 to match the rest of the project (UE 5.5+ requirement).
+		// C++20 (UE 5.5+ default).
 		CppStandard = CppStandardVersion.Cpp20;
 
 		// RTSPStreamerImpl.cpp is pure GStreamer/GLib and MUST NOT see UE Core
@@ -34,8 +34,8 @@ public class ScreenStreamRTSPPlugin : ModuleRules
 		PCHUsage = ModuleRules.PCHUsageMode.NoPCHs;
 		bUseUnity = false;
 
-		// GStreamer is a C library; no UE exceptions required, but keep parity
-		// with the SDK plugin which enables them.
+		// GStreamer is a C library; exceptions are not strictly required but are
+		// kept on (harmless; matches how the module has always been built).
 		bEnableExceptions = true;
 
 		PublicDependencyModuleNames.AddRange(new string[]
@@ -75,14 +75,13 @@ public class ScreenStreamRTSPPlugin : ModuleRules
 	{
 		// Priority 1: a pre-built GStreamer tree bundled in the plugin. REQUIRED
 		// when cross-compiling for Linux from a Windows host (no pkg-config / /usr
-		// there); on a native Linux host it is used if present. Layout mirrors
-		// GatewaySDKPlugin/ThirdParty:
+		// there); on a native Linux host it is used if present. Layout:
 		//   ThirdParty/GStreamerLinux/include/{gstreamer-1.0,glib-2.0}
 		//   ThirdParty/GStreamerLinux/lib/{libgstreamer-1.0.so,...,glib-2.0/include/glibconfig.h}
 		// GStreamer/GLib are pure C, so the stock Ubuntu .so link fine from UE's
-		// clang/libc++ target — the ABI boundary is C (glibc), not C++. Hence,
-		// unlike the gateway-cpp SDK, no libc++ rebuild is needed; extract the
-		// dev libs straight from an Ubuntu 24.04 install.
+		// clang/libc++ target — the ABI boundary is C (glibc), not C++. Hence no
+		// libc++ rebuild is needed; extract the dev libs straight from an
+		// Ubuntu 24.04 install.
 		string tpDir = Path.Combine(ModuleDirectory, "..", "..", "ThirdParty", "GStreamerLinux");
 		string tpInc = Path.Combine(tpDir, "include");
 		string tpLib = Path.Combine(tpDir, "lib");
@@ -124,7 +123,7 @@ public class ScreenStreamRTSPPlugin : ModuleRules
 			throw new BuildException(
 				"Cross-compiling for Linux requires GStreamer prebuilt libs bundled at:\n  " +
 				tpDir + "\n(extract include/ + lib/ from an Ubuntu 24.04 install — see " +
-				"worldsim/Docs/RTSP_SETUP_AND_RUN.md §C).");
+				"the plugin README, \"Cross-compiling for Linux from a Windows host\").");
 		}
 
 		// Priority 3: native Linux without pkg-config — stock Ubuntu 24.04 paths.
@@ -239,8 +238,7 @@ public class ScreenStreamRTSPPlugin : ModuleRules
 		}
 
 		// Stage the GStreamer runtime DLLs next to the executable so the
-		// packaged build can find them (same trick GatewaySDKPlugin uses for
-		// OpenSSL). We stage the whole bin/ directory's DLLs to cover the
+		// packaged build can find them. We stage the whole bin/ directory's DLLs to cover the
 		// transitive plugin dependencies (libav, x264, nvcodec, ...).
 		if (Directory.Exists(bin))
 		{

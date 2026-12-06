@@ -150,7 +150,7 @@ namespace
 	}
 
 	// Linux: distros don't package gst-plugins-rs, so whipclientsink (rswebrtc) and
-	// rtpgccbwe (rsrtp) are built on the host by Scripts/build-gst-webrtc-plugins.sh
+	// rtpgccbwe (rsrtp) are built on the host by the plugin's Scripts/build-gst-webrtc-plugins.sh
 	// into <exe dir>/gstreamer-1.0 — next to the binary, not into the system. The
 	// system plugin dir is still searched as usual; this only ADDS that folder.
 	// Done after gst_init (scan_path works on a live registry), so it also works
@@ -413,7 +413,7 @@ bool FWhipStreamerImpl::Start(const FSettings& InSettings)
 			{
 				LogMsg(2, "WHIP pipeline missing appsrc 'src' or 'whip' sink — "
 					"is whipclientsink installed? (gst-inspect-1.0 whipclientsink; "
-					"on Linux run Scripts/build-gst-webrtc-plugins.sh)");
+					"on Linux run the plugin's Scripts/build-gst-webrtc-plugins.sh)");
 				if (AppSrc) { gst_object_unref(AppSrc); }
 				bOk = false;
 			}

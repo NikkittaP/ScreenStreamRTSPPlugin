@@ -1,6 +1,6 @@
 # ScreenStreamRTSPPlugin
 
-**Version:** 1.4.0  
+**Version:** 1.5.0  
 **Engine Version:** Unreal Engine 5.5+ (developed on 5.7, in production on 5.8)  
 **Platforms:** Win64, Linux  
 **License:** MIT License
@@ -28,10 +28,10 @@ apply to it.
 | Server | embedded `gst-rtsp-server` inside the engine | none — the engine *publishes* to your WHIP ingest |
 | Ports bound | one TCP port per actor (`ServerPort`) | **none** |
 | Actors per process | one per port | unlimited — a rig per camera is the intended use |
-| Encoding | in-plugin H.264 (NVENC or `x264enc`), fixed `TargetBitrateKbps` | `whipclientsink` auto-encodes and runs congestion control (adaptive) |
+| Encoding | in-plugin H.264 (NVENC or `x264enc`), fixed `TargetBitrateKbps` | `whipclientsink` encodes (H.264 by default → NVENC when present) and runs congestion control (adaptive) |
 | Encodes when | only while a client is connected | continuously while enabled (a WHIP ingest has no "client connected" signal) |
 | Viewer | any RTSP player (VLC, ffplay, `gst-launch`) | subscribes on the SFU / media-server side |
-| Extra deps | none beyond core GStreamer | `whipclientsink` (gst-plugins-rs) + `webrtcbin` (gst-plugins-bad) |
+| Extra deps | none beyond core GStreamer | `whipclientsink` (gst-plugins-rs) + `webrtcbin` (gst-plugins-bad); on Linux built by [`Scripts/build-gst-webrtc-plugins.sh`](Scripts/build-gst-webrtc-plugins.sh) |
 
 **Which mode do I want?**
 
@@ -57,11 +57,14 @@ directly from C++/Blueprint still works exactly as before — see
 - **Configurable WebRTC congestion-control window** (min / start / max bitrate) so a
   fresh publish doesn't start blocky while GCC ramps
 - **Multiple UMG/Slate overlays** composited into the stream (stacked, add-order = z-order)
-- **Runtime resolution change** via in-place caps renegotiation on both transports (the
-  session stays up; the viewer recovers automatically after a brief glitch)
+- **Runtime resolution change** — RTSP renegotiates caps in place (the session stays up);
+  WHIP restarts the publish at the new size by default (`bRestartWhipOnResize`)
 - Captures only while someone is consuming the stream — no GPU/CPU cost when idle
-- **Automatic WHIP retry** with capped exponential backoff (2 s → 30 s) when a publish
-  dies (ingest restart, network blip)
+- **WebRTC codec pinned to H.264 by default** (`WebRtcVideoCaps`) so the WHIP path is
+  hardware-encoded instead of the ingest picking software VP8
+- **Self-healing WHIP publish**: automatic retry with capped exponential backoff
+  (2 s → 30 s) when a publish dies, plus a connect watchdog that restarts a session
+  whose peer never reaches CONNECTED
 - Blueprint and C++ API
 - Low-latency `zerolatency` tuning, regular SPS/PPS so late joiners decode quickly
 - Win64 and Linux
@@ -163,9 +166,29 @@ need either — if they are missing, WHIP start fails (logged) and RTSP is unaff
 
 - **Windows:** the official GStreamer 1.22+ MSVC *development* installer ships both.
   Verify: `gst-inspect-1.0 whipclientsink` and `gst-inspect-1.0 webrtcbin`.
-- **Ubuntu/Linux:** `webrtcbin` comes with `gstreamer1.0-plugins-bad`; `whipclientsink`
-  ships in the Rust plugin set (`gstreamer1.0-plugins-rs` where packaged, or built from
-  `gst-plugins-rs`). Verify with the same two `gst-inspect-1.0` commands.
+- **Ubuntu/Linux:** `webrtcbin` comes with `gstreamer1.0-plugins-bad` (ICE needs
+  `gstreamer1.0-nice`). `whipclientsink` and `rtpgccbwe` come from `gst-plugins-rs`, which
+  Ubuntu/Debian do **not** package. Build them on the target host with the script shipped
+  in this plugin:
+
+  ```bash
+  # on the Linux box that runs the packaged game/server (Ubuntu/Debian, needs sudo for apt)
+  Plugins/ScreenStreamRTSPPlugin/Scripts/build-gst-webrtc-plugins.sh \
+      --dest /path/to/MyProject/Binaries/Linux      # folder with MyProject-Linux-Shipping
+  ```
+
+  It installs the apt build deps, builds the two plugins against the **system** GStreamer
+  version in a private, throw-away Rust toolchain (~10–20 min the first time), and puts
+  `libgstrswebrtc.so` + `libgstrsrtp.so` into `<binary dir>/gstreamer-1.0/`. The plugin
+  scans that folder at startup, so nothing is installed system-wide. Re-run it after a
+  GStreamer upgrade (it notices the version change); `--force` rebuilds,
+  `--keep-cache` speeds up rebuilds.
+
+  The script also applies a small local patch to `gst-plugins-rs` (nested
+  `block_on` in `utils::wait`): without it, a WHIP session that ends with an error can
+  **abort the whole process** with a tokio "Cannot start a runtime from within a runtime"
+  panic instead of just dropping the publish. If you install `whipclientsink` some other
+  way, make sure your build carries an equivalent fix.
 
 > `webrtcbin` needs `libnice >= 0.1.23`. Some older/stripped distributions build
 > GStreamer's webrtc without a usable `nice` backend, in which case `webrtcbin` is absent
@@ -257,11 +280,16 @@ StreamManagerRTSP->AddOverlayWidget(Hud);
 
 ### Runtime resolution change
 
-`SetStreamResolution(NewWidth, NewHeight)` resizes the capture + stream in place: it
-renegotiates the live appsrc caps, the encoder emits a fresh keyframe, and connected
-players recover automatically after a short glitch (no reconnect). Dimensions are
-clamped and rounded to even (H.264 requirement). No-op when unchanged. The change
-applies to the WebRTC/WHIP session too, if enabled.
+`SetStreamResolution(NewWidth, NewHeight)` resizes the capture + stream at runtime (e.g.
+to match the active sensor). Dimensions are clamped and rounded to even (H.264
+requirement); no-op when unchanged.
+
+- **RTSP** renegotiates the live appsrc caps in place: the encoder emits a fresh keyframe
+  and connected players recover after a short glitch (no reconnect).
+- **WHIP** restarts the publish at the new size by default (`bRestartWhipOnResize = true`;
+  the viewer gets a fresh track after ~1 s). `webrtcsink` does not reliably forward
+  renegotiated caps to the remote peer, so in-place renegotiation (`false`) can leave
+  viewers on the old resolution.
 
 ### WebRTC / WHIP publishing
 
@@ -281,6 +309,15 @@ Settings (**Stream|WebRTC**):
   estimator so the first seconds aren't blocky; `Min` keeps a transient loss from
   dropping the stream to a slideshow. Applied only when the installed
   `whipclientsink` exposes those properties (older builds silently keep defaults).
+- `WebRtcVideoCaps` (`video/x-h264`) — codecs offered to the ingest, as GStreamer caps
+  (`;`-separated). With no restriction an SFU such as LiveKit tends to pick VP8, which
+  `webrtcsink` can only encode in software (several CPU cores per 720p stream). H.264
+  lets it use NVENC (`nvh264enc`) when available, `x264enc` otherwise. Empty = offer all.
+- `WebRtcStunServer` (empty) — `stun://host:port` for ICE. Empty = no STUN: gathering
+  finishes immediately and the WHIP POST goes out without waiting; the ingest still
+  learns our address from host candidates. Set one only if your network really needs
+  server-reflexive candidates.
+- `bRestartWhipOnResize` (true) — see [Runtime resolution change](#runtime-resolution-change).
 
 > `TargetBitrateKbps` and `bUseHardwareEncoder` are **RTSP-only** — the WebRTC path
 > uses `whipclientsink`'s own encoder and adapts its bitrate. That is why the Details
@@ -294,12 +331,18 @@ Behaviour notes:
   and overlay refresh.
 - A publish that dies (ingest restart, 503 while ICE gathers, network blip) is
   re-created automatically with capped exponential backoff (2 s → 4 s → … → 30 s).
-  `IsWebRtcPublishing()` reports the live state.
+  The backoff is reset only after a session has stayed connected for 20 s, so a
+  publish that "starts" but dies within seconds (e.g. NVENC out of sessions) keeps
+  backing off instead of restarting every 2 s. `IsWebRtcPublishing()` reports the
+  live state.
+- **Connect watchdog:** a session can hang before ICE/the WHIP POST completes without
+  ever posting a bus error (seen when many actors start at the same moment). If the
+  peer is not CONNECTED within 8 s, the publisher is torn down and started again.
 - If `whipclientsink` / `webrtcbin` are missing, or the ingest rejects the connection,
   WHIP fails and logs it — in `RTSP + WebRTC` mode **RTSP is never affected**.
 - Pipeline: `appsrc(BGRA) → queue → videoconvert → whipclientsink`. `whipclientsink`
-  auto-encodes to H.264 and runs Google Congestion Control, so the plugin feeds it raw
-  frames and never pre-encodes. See
+  encodes (codec per `WebRtcVideoCaps`) and runs Google Congestion Control, so the
+  plugin feeds it raw frames and never pre-encodes. See
   [Requirements → WebRTC / WHIP](#webrtc--whip-optional--only-if-you-use-a-webrtc-mode).
 
 ### Transport mode API
@@ -373,6 +416,9 @@ the Stream Mode you pick.
 | WebRTC | `WebRtcMinBitrateKbps` | int32 | 1000 | Congestion-control floor |
 | WebRTC | `WebRtcStartBitrateKbps` | int32 | 3000 | Seed bitrate — skips the slow GCC ramp |
 | WebRTC | `WebRtcMaxBitrateKbps` | int32 | 6000 | Congestion-control ceiling |
+| WebRTC | `WebRtcVideoCaps` | FString | `video/x-h264` | Codec(s) offered over WHIP; empty = all |
+| WebRTC | `bRestartWhipOnResize` | bool | true | Restart (vs renegotiate) WHIP on `SetStreamResolution` |
+| WebRTC | `WebRtcStunServer` | FString | (empty) | `stun://host:port`; empty = no STUN |
 | Overlay | `OverlayRefreshInterval` | int32 | 1 | Overlay GPU readback frequency (frames) |
 | Diagnostics | `VerboseLogging` | bool | false | Verbose log output |
 
@@ -409,6 +455,16 @@ the Stream Mode you pick.
   backoff), so watch for repeating "WHIP publish retry" lines. RTSP is unaffected.
 - **WebRTC: "WebRTC is enabled but WHIP URL is empty"** — the mode selects WebRTC but
   `WhipUrl` was never set. Nothing is published until it is.
+- **WebRTC: high CPU / low FPS on the WHIP path** — the ingest negotiated VP8 (software
+  `vp8enc`). Keep `WebRtcVideoCaps = video/x-h264` (the default) and check the log line
+  `WHIP video-caps: …`.
+- **WebRTC: "WHIP session not connected after 8s … restarting publisher"** — the peer
+  never reached CONNECTED (ingest overloaded, UDP blocked, many simultaneous starts). The
+  plugin keeps retrying; if it never connects, check UDP reachability between the two
+  hosts or set `WebRtcStunServer`.
+- **Linux: the process aborts with a Rust/tokio panic ("Cannot start a runtime from
+  within a runtime") when a WHIP session drops** — your `whipclientsink` lacks the
+  nested-`block_on` fix. Rebuild it with `Scripts/build-gst-webrtc-plugins.sh`.
 - **WebRTC: first seconds are blocky** — raise `WebRtcStartBitrateKbps`. If it never
   improves, your `whipclientsink` build may not expose the bitrate properties (they are
   applied only when present) — check `gst-inspect-1.0 whipclientsink | grep bitrate`.
@@ -448,10 +504,29 @@ sudo apt install -y \
   gstreamer1.0-plugins-bad gstreamer1.0-plugins-ugly gstreamer1.0-libav gstreamer1.0-tools
 ```
 
+For WebRTC/WHIP also install `gstreamer1.0-nice` and build `whipclientsink` into
+`<binary dir>/gstreamer-1.0/` with
+[`Scripts/build-gst-webrtc-plugins.sh`](#webrtc--whip-optional--only-if-you-use-a-webrtc-mode)
+(copy the script to the deploy box if the plugin source isn't there).
+
 > `libgstrtspserver-1.0-0` is **not** pulled in by the plugin metapackages — list it
 > explicitly. On Linux `libgstreamer` loads from `/usr/lib`, so plugin discovery is
 > native — the Windows `GST_PLUGIN_PATH` staging is a Windows-only concern. On a GPU-less
 > host the `nvh264enc` factory is absent and the producer auto-falls back to `x264enc`.
+
+## Changelog
+
+- **1.5.0** — WHIP: H.264 offered by default (`WebRtcVideoCaps`, NVENC instead of
+  software VP8), STUN off unless `WebRtcStunServer` is set, 8 s connect watchdog,
+  backoff that survives short-lived sessions, WHIP restart on resolution change
+  (`bRestartWhipOnResize`). Linux: `<binary dir>/gstreamer-1.0` is scanned at startup;
+  `Scripts/build-gst-webrtc-plugins.sh` builds `whipclientsink`/`rtpgccbwe` there.
+- **1.4.0** — explicit `StreamMode` selector and mode-aware Details panel;
+  `bEnableRtsp` toggle for WHIP-only actors; WHIP auto-retry with capped backoff;
+  congestion-control bitrate window.
+- **1.3.0** — idle capture gating, zero-copy frame push, parallel overlay composite.
+- **1.2.0** — optional WebRTC publish over WHIP alongside RTSP.
+- **1.1.0** — cross-OS GStreamer build/runtime support, robust encoder selection.
 
 ## Based on
 
