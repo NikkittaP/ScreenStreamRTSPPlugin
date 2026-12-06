@@ -113,7 +113,7 @@ log "gst-plugins-rs tag: $TAG"
 
 # Bump PATCH_REV whenever the local patches below change: the stamp then no
 # longer matches and existing installs rebuild without --force.
-PATCH_REV="ss1"
+PATCH_REV="ws1"   # historical id; changing it forces a rebuild on existing hosts
 BUILD_ID="$TAG+$PATCH_REV"
 
 STAMP="$PLUGIN_DIR/.built-from"
@@ -155,7 +155,7 @@ if [ ! -d "$SRC/.git" ]; then
 fi
 cd "$SRC"
 
-# ── Local patch (ss1): no nested block_on in utils::wait ─────────────────────
+# ── Local patch (ws1): no nested block_on in utils::wait ─────────────────────
 # Upstream bug (seen with 1.28.2, still present in 1.28.9): when a WHIP
 # session's pipeline posts ERROR/EOS, webrtcsink's per-session bus task — a
 # tokio worker — calls remove_session → signaller "end-session" →
